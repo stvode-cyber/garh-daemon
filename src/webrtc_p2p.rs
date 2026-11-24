@@ -102,6 +102,13 @@ pub struct P2PCfg {
 // 恢复条件：新 ICE Connected 事件 → handler 里 clear，或 30s 后主循环自动 clear。
 static RECONNECT_PAUSED: AtomicBool = AtomicBool::new(false);
 
+// ─── P2-D SRTP context ready 标志 ───
+// signaling state stable 后，DTLS 还需要几百 ms 握手才能建好 SRTP context。
+// 这段时间 write_rtp 会被 webrtc-rs SRTP handler 拒绝 → 狂刷 WARN。
+// RTCPeerConnectionState::Connected 触发 = 信令+ICE+DTLS+SCTP 全链路 ready = SRTP context 肯定在。
+// re-offer 时重置为 false，等新的 Connected 事件再 set true。
+static P2P_CONNECTED: AtomicBool = AtomicBool::new(false);
+
 /// 🎥 P2P 侧 → Relay 发送配置（截 A Day 24）
 /// P2P task 产生的 SdpOffer/SdpAnswer/IceCandidate → try_send 进这些 Sender
 /// transport Send task try_recv → 组装 RelayFrame → send_json 发回对端
@@ -474,6 +481,9 @@ impl PeerConnectionEventHandler for P2PEventHandler {
         match state {
             RTCPeerConnectionState::Connected => {
                 info!("[P2P-PC] ✅ Connected — 信令 + ICE + DTLS + SCTP 全链路 ready");
+                // P2-D：DTLS 握手完成 → SRTP context 已建 → write_rtp 安全
+                P2P_CONNECTED.store(true, Ordering::SeqCst);
+                info!("[P2P-VP8] ✅ SRTP context ready → VP8 write_rtp 安全");
             }
             RTCPeerConnectionState::Disconnected => {
                 error!("[P2P-PC] 🔴 Disconnected — PeerConnection 高层断链！看 ICE state change 找根因");
@@ -1042,6 +1052,12 @@ pub async fn run_p2p_task(
     // Day 33：无限重发 + 递增间隔（5s → 10s → 20s → 30s 封顶），
     // 不再有 20 次上限——对端无论何时重启都能收到 Offer
     let mut sdp_answer_received = false;
+    // GAP-ICE-1：Controller(Answer) 方 dedup——Controlled 无限重发 SdpOffer
+    // （Day 33 重发机制）会让 Controller 每次收到都 close+rebuild PC + apply_ice_restart
+    // → 生成新随机 ufrag/pwd → 但新 credentials 没同步回 Controlled → ErrMismatchUsername
+    // 根因确认：Controller 连续收到 3 次重复 SdpOffer → 3 次 apply_ice_restart
+    // → 每次生成新 ufrag（如 TAHEtcXaJAMtFcIO）→ Controlled 还在用旧的（SdpAnswer 里的）
+    let mut sdp_offer_processed = false;
     // Chg-013: 初始化为 Instant::now() 让第一次重发等完整间隔（5s），
     // 而不是用 -10s 让主循环第一次 tick 就触发重发（200ms 内就重发 → receiver rebuild → TrackRemote drop!）
     let mut last_offer_resend = Instant::now();
@@ -1111,6 +1127,8 @@ pub async fn run_p2p_task(
                             // P2-B：set_local_description() 清 SRTP context 前，先 pause VP8 write_rtp
                             // 避免 200ms race 窗口内的 SrtpHandler WARN 刷屏
                             RECONNECT_PAUSED.store(true, Ordering::SeqCst);
+                            // P2-D：re-offer 会清 SRTP context → P2P_CONNECTED 也重置，等新 Connected 事件
+                            P2P_CONNECTED.store(false, Ordering::SeqCst);
                             paused_until = Instant::now() + Duration::from_secs(30);
                             info!("[P2P-RECONNECT] ⏸️ VP8 write_rtp 暂停 30s (提前于 set_local_description)");
 
@@ -1170,11 +1188,18 @@ pub async fn run_p2p_task(
                     let handled = if let Some(rx) = sdpo_rx {
                         match rx.try_recv() {
                             Ok(payload) => {
-                                // GAP-011：Controller(Answer) 方收到新 Offer → 旧 PC signaling state
-                                // 可能不是 Stable（同一 session B 重启 → 旧 PC 已协商过），
-                                // webrtc-rs 拒绝对非 Stable 状态 PC 调 set_remote → Offer 被吞。
-                                // 解法：先 close 旧 PC + rebuild 全新 PC（保证 Stable）+ 再 handle_sdp
-                                if !is_offer {
+                                // GAP-ICE-1 修复：Controller(Answer) 方 dedup SdpOffer
+                                // Controlled 的无限重发机制（Day 33）会重复投递同一 SdpOffer
+                                // 之前每次都触发 rebuild + apply_ice_restart → 生成新 ufrag/pwd
+                                // → 新 credentials 没同步回 Controlled → ErrMismatchUsername 狂刷
+                                if !is_offer && sdp_offer_processed {
+                                    warn!("[P2P] ⚠️ SdpOffer 重复到达，跳过（已处理过，防 ICE credentials 混乱）");
+                                    true // drain 但不处理
+                                } else if !is_offer {
+                                    // GAP-011：Controller(Answer) 方收到新 Offer → 旧 PC signaling state
+                                    // 可能不是 Stable（同一 session B 重启 → 旧 PC 已协商过），
+                                    // webrtc-rs 拒绝对非 Stable 状态 PC 调 set_remote → Offer 被吞。
+                                    // 解法：先 close 旧 PC + rebuild 全新 PC（保证 Stable）+ 再 handle_sdp
                                     let old_pc = pc;
                                     info!("[P2P] GAP-011 旧 PC close + rebuild（Answer 方收到新 Offer）");
                                     let _ = old_pc.close().await;
@@ -1186,7 +1211,6 @@ pub async fn run_p2p_task(
                                         Ok(core) => {
                                             pc = core.pc;
                                             video_track_with_pt = core.vp8_track_with_pt;
-                                            // dc_input_opt / dc_clip_opt 类型不同，用新变量覆盖
                                             let _old_dc_input = std::mem::replace(&mut dc_input_opt, core.dc_input_opt);
                                             let _old_dc_clip = std::mem::replace(&mut dc_clip_opt, core.dc_clip_opt);
                                             vp8_track = video_track_with_pt.as_ref()
@@ -1198,9 +1222,14 @@ pub async fn run_p2p_task(
                                             return Err(e);
                                         }
                                     }
+                                    handle_sdp(pc.as_ref(), "offer", payload, p2p_send_cfg.as_ref()).await;
+                                    sdp_offer_processed = true;
+                                    true
+                                } else {
+                                    // is_offer=true（Controlled 方）→ 收到对端 SdpOffer（本不该发生）
+                                    handle_sdp(pc.as_ref(), "offer", payload, p2p_send_cfg.as_ref()).await;
+                                    true
                                 }
-                                handle_sdp(pc.as_ref(), "offer", payload, p2p_send_cfg.as_ref()).await;
-                                true
                             }
                             Err(crossbeam_channel::TryRecvError::Empty) => false,
                             Err(crossbeam_channel::TryRecvError::Disconnected) => {
@@ -1216,13 +1245,19 @@ pub async fn run_p2p_task(
                     let handled = if let Some(rx) = sdpa_rx {
                         match rx.try_recv() {
                             Ok(payload) => {
-                                handle_sdp(pc.as_ref(), "answer", payload, p2p_send_cfg.as_ref()).await;
-                                // Offer 方收到 SdpAnswer → 停止重发
-                                if is_offer {
-                                    sdp_answer_received = true;
-                                    info!("[P2P] ✅ 收到 SdpAnswer → 停止 SdpOffer 重发 (共重发 {} 次)", offer_resend_count);
+                                // 防 Relay 重复投递 SdpAnswer → 第二次 set_remote_description 会失败
+                                if sdp_answer_received {
+                                    warn!("[P2P] ⚠️ SdpAnswer 重复到达，跳过（已收到过）");
+                                    true // drain 掉但不处理
+                                } else {
+                                    handle_sdp(pc.as_ref(), "answer", payload, p2p_send_cfg.as_ref()).await;
+                                    // Offer 方收到 SdpAnswer → 停止重发
+                                    if is_offer {
+                                        sdp_answer_received = true;
+                                        info!("[P2P] ✅ 收到 SdpAnswer → 停止 SdpOffer 重发 (共重发 {} 次)", offer_resend_count);
+                                    }
+                                    true
                                 }
-                                true
                             }
                             Err(crossbeam_channel::TryRecvError::Empty) => false,
                             Err(crossbeam_channel::TryRecvError::Disconnected) => {
@@ -1269,10 +1304,10 @@ pub async fn run_p2p_task(
                     // Day 32：全局 seq counter（Day 31 Vp8SenderState.seq_counter 已删）
                     static VP8_SEQ_COUNTER: AtomicU16 = AtomicU16::new(0);
 
-                    // [FIX-D] try_iter().take(6)：每 tick 最多处理 6 帧
+                    // [FIX-D] try_iter().take(8)：每 tick 最多处理 8 帧
                     // channel 空自动退 → 不阻塞主循环 →
                     // 还能每 tick 留时间给 sdpa/sdpo/ice try_recv
-                    for frame in rx.try_iter().take(6) {
+                    for frame in rx.try_iter().take(8) {
                                 let vp8_frame = &frame.data;
                                 let frame_ts_start =
                                     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)
@@ -1309,11 +1344,18 @@ pub async fn run_p2p_task(
                                     // "Care must be taken to not increase the sequence number
                                     //  while the sender is paused... breaks SRTP"
                                     let vp8_paused = RECONNECT_PAUSED.load(Ordering::SeqCst)
-                                        || (is_offer && !sdp_answer_received);
+                                        || (is_offer && !sdp_answer_received)
+                                        || !P2P_CONNECTED.load(Ordering::SeqCst);
                                     if vp8_paused {
                                         packets_skipped_paused += 1;
                                         if packets_skipped_paused <= 3 || packets_skipped_paused % 50 == 0 {
-                                            let reason = if RECONNECT_PAUSED.load(Ordering::SeqCst) { "reconnect" } else { "no-answer" };
+                                            let reason = if RECONNECT_PAUSED.load(Ordering::SeqCst) {
+                                                "reconnect"
+                                            } else if !P2P_CONNECTED.load(Ordering::SeqCst) {
+                                                "dtls-handshake"
+                                            } else {
+                                                "no-answer"
+                                            };
                                             let upcoming_seq = VP8_SEQ_COUNTER.load(Ordering::Relaxed);
                                             info!("[P2P-VP8] ⏸️ 跳过 write_rtp upcoming_seq={} ({}) pkt={}",
                                                   upcoming_seq, reason, packets_skipped_paused);
