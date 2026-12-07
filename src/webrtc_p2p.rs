@@ -1057,7 +1057,10 @@ pub async fn run_p2p_task(
     // → 生成新随机 ufrag/pwd → 但新 credentials 没同步回 Controlled → ErrMismatchUsername
     // 根因确认：Controller 连续收到 3 次重复 SdpOffer → 3 次 apply_ice_restart
     // → 每次生成新 ufrag（如 TAHEtcXaJAMtFcIO）→ Controlled 还在用旧的（SdpAnswer 里的）
-    let mut sdp_offer_processed = false;
+    // GAP-ICE-1 gap fix #2：用 ufrag 对比替代 bool
+    // bool 标记无法区分"同一 Offer 无限重发"vs"对端重建 PC 后的全新 Offer"
+    // 新 Offer 的 ufrag 一定不同（webrtc-rs 每次重建随机生成）
+    let mut last_offer_ufrag: Option<String> = None;
     // Chg-013: 初始化为 Instant::now() 让第一次重发等完整间隔（5s），
     // 而不是用 -10s 让主循环第一次 tick 就触发重发（200ms 内就重发 → receiver rebuild → TrackRemote drop!）
     let mut last_offer_resend = Instant::now();
@@ -1192,39 +1195,69 @@ pub async fn run_p2p_task(
                                 // Controlled 的无限重发机制（Day 33）会重复投递同一 SdpOffer
                                 // 之前每次都触发 rebuild + apply_ice_restart → 生成新 ufrag/pwd
                                 // → 新 credentials 没同步回 Controlled → ErrMismatchUsername 狂刷
-                                if !is_offer && sdp_offer_processed {
-                                    warn!("[P2P] ⚠️ SdpOffer 重复到达，跳过（已处理过，防 ICE credentials 混乱）");
-                                    true // drain 但不处理
-                                } else if !is_offer {
-                                    // GAP-011：Controller(Answer) 方收到新 Offer → 旧 PC signaling state
-                                    // 可能不是 Stable（同一 session B 重启 → 旧 PC 已协商过），
-                                    // webrtc-rs 拒绝对非 Stable 状态 PC 调 set_remote → Offer 被吞。
-                                    // 解法：先 close 旧 PC + rebuild 全新 PC（保证 Stable）+ 再 handle_sdp
-                                    let old_pc = pc;
-                                    info!("[P2P] GAP-011 旧 PC close + rebuild（Answer 方收到新 Offer）");
-                                    let _ = old_pc.close().await;
-                                    match build_pc_core(
-                                        &cfg, is_offer, &p2p_send_cfg,
-                                        sample_rx.as_ref(), input_rx.as_ref(), clipboard_rx.as_ref(),
-                                        p2p_dc_flag.as_ref(), &reconnect_tx,
-                                    ).await {
-                                        Ok(core) => {
-                                            pc = core.pc;
-                                            video_track_with_pt = core.vp8_track_with_pt;
-                                            let _old_dc_input = std::mem::replace(&mut dc_input_opt, core.dc_input_opt);
-                                            let _old_dc_clip = std::mem::replace(&mut dc_clip_opt, core.dc_clip_opt);
-                                            vp8_track = video_track_with_pt.as_ref()
-                                                .map(|(t, _pt)| Arc::clone(t));
-                                            info!("[P2P] ✅ GAP-011 rebuild 成功 → pc is Stable，可接受新 Offer");
+                                //
+                                // v2 gap fix：从 bool 升级为 ufrag 对比
+                                // bool 区分不了"同一 Offer 无限重发"vs"对端重建 PC 后全新 Offer"
+                                // 新 Offer 的 ufrag 一定不同（webrtc-rs 每次重建随机生成）
+                                let incoming_ufrag = extract_ice_ufrag(&payload);
+                                if !is_offer {
+                                    // Controller(Answer) 方：ufrag 对比 dedup
+                                    let is_same_offer = last_offer_ufrag.as_deref()
+                                        == incoming_ufrag.as_deref();
+                                    if is_same_offer {
+                                        // ufrag 完全相同 = 同一 Offer 重发（Day 33 无限重发机制）
+                                        // → 跳过，不 rebuild 不 apply_ice_restart
+                                        warn!("[P2P] ⚠️ SdpOffer 重复到达（ufrag={:?}），跳过", incoming_ufrag);
+                                        true // drain 但不处理
+                                    } else {
+                                        // ufrag 不同 = 全新 Offer（对端重建 PC 后新发）
+                                        // → rebuild + handle_sdp + 更新 last_offer_ufrag
+                                        let old_ref = last_offer_ufrag.as_deref();
+                                        match (old_ref, incoming_ufrag.as_deref()) {
+                                            (Some(last), Some(curr)) => {
+                                                info!("[P2P] 🆕 SdpOffer ufrag 变化 ({:?} → {:?})，视为新 Offer", last, curr);
+                                            }
+                                            (None, _) => {
+                                                info!("[P2P] 📥 首次 SdpOffer 到达，处理");
+                                            }
+                                            _ => {
+                                                // 老 Offer 有 ufrag 但新 Offer 没有（理论上不会）
+                                                info!("[P2P] 📥 SdpOffer 到达（old={:?} new={:?}），处理", old_ref, incoming_ufrag.as_deref());
+                                            }
                                         }
-                                        Err(e) => {
-                                            error!("[P2P] ❌ GAP-011 rebuild 失败: {}", e);
-                                            return Err(e);
+
+                                        // GAP-ICE-1 gap fix #1：rebuild 路径也必须 reset P2P_CONNECTED
+                                        // （re-offer 路径 line 1131 已有 reset，但 rebuild 分支漏了）
+                                        // 旧 PC 留下的 P2P_CONNECTED=true 会让新 PC DTLS 握手阶段
+                                        // 提前放行 VP8 write_rtp → 刷 SrtpHandler WARN
+                                        P2P_CONNECTED.store(false, Ordering::SeqCst);
+
+                                        let old_pc = pc;
+                                        info!("[P2P] GAP-011 旧 PC close + rebuild（Answer 方收到新 Offer）");
+                                        let _ = old_pc.close().await;
+                                        match build_pc_core(
+                                            &cfg, is_offer, &p2p_send_cfg,
+                                            sample_rx.as_ref(), input_rx.as_ref(), clipboard_rx.as_ref(),
+                                            p2p_dc_flag.as_ref(), &reconnect_tx,
+                                        ).await {
+                                            Ok(core) => {
+                                                pc = core.pc;
+                                                video_track_with_pt = core.vp8_track_with_pt;
+                                                let _old_dc_input = std::mem::replace(&mut dc_input_opt, core.dc_input_opt);
+                                                let _old_dc_clip = std::mem::replace(&mut dc_clip_opt, core.dc_clip_opt);
+                                                vp8_track = video_track_with_pt.as_ref()
+                                                    .map(|(t, _pt)| Arc::clone(t));
+                                                info!("[P2P] ✅ GAP-011 rebuild 成功 → pc is Stable，可接受新 Offer");
+                                            }
+                                            Err(e) => {
+                                                error!("[P2P] ❌ GAP-011 rebuild 失败: {}", e);
+                                                return Err(e);
+                                            }
                                         }
+                                        handle_sdp(pc.as_ref(), "offer", payload, p2p_send_cfg.as_ref()).await;
+                                        last_offer_ufrag = incoming_ufrag;
+                                        true
                                     }
-                                    handle_sdp(pc.as_ref(), "offer", payload, p2p_send_cfg.as_ref()).await;
-                                    sdp_offer_processed = true;
-                                    true
                                 } else {
                                     // is_offer=true（Controlled 方）→ 收到对端 SdpOffer（本不该发生）
                                     handle_sdp(pc.as_ref(), "offer", payload, p2p_send_cfg.as_ref()).await;
@@ -1510,6 +1543,18 @@ pub async fn run_p2p_task(
     info!("[P2P] 👋 PeerConnection close 成功");
 
     Ok(())
+}
+
+/// 从 SDP payload 里提取 a=ice-ufrag: 值
+/// 用 ufrag 对比替代 bool 标记，区分"同一 Offer 重发"vs"对端重建后的全新 Offer"
+fn extract_ice_ufrag(payload: &serde_json::Value) -> Option<String> {
+    let sdp = payload.get("sdp").and_then(|v| v.as_str())?;
+    for line in sdp.lines() {
+        if let Some(rest) = line.strip_prefix("a=ice-ufrag:") {
+            return Some(rest.trim().to_string());
+        }
+    }
+    None
 }
 
 // =====================================================================
