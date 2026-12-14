@@ -1077,6 +1077,11 @@ pub async fn run_p2p_task(
     // re-offer 期间 VP8 encode 暂停的超时点（30s 兜底，新 ICE Connected 可提前 clear）
     let mut paused_until = Instant::now() - Duration::from_secs(1);
 
+    // === WebRTC Stats API 周期轮询（P2P Connected 后每 10s）===
+    // Day 42：webrtc-rs 0.21.1 get_stats() —— 原生 WebRTC 指标（丢包/抖动/RTT/带宽）
+    const STATS_POLL_INTERVAL: Duration = Duration::from_secs(10);
+    let mut last_stats_polled = Instant::now() - Duration::from_secs(9); // 首次 Connected 后约 1s 触发
+
     // 临时测试开关：GARH_FORCE_RECONNECT_TEST=1 → Offer 方 5s 后自动 try_send reconnect_rx
     // 用途：coturn srflx pair 不会因 TURN server 停而 Disconnected，
     //       强制触发验证 do_reconnect() 代码路径
@@ -1166,6 +1171,57 @@ pub async fn run_p2p_task(
                 if RECONNECT_PAUSED.load(Ordering::SeqCst) && Instant::now() >= paused_until {
                     RECONNECT_PAUSED.store(false, Ordering::SeqCst);
                     info!("[P2P-RECONNECT] ⏰ VP8 write_rtp 暂停超时，自动恢复");
+                }
+
+                // ─── Day 42：WebRTC Stats API 周期轮询（P2P Connected 后每 10s）───
+                if P2P_CONNECTED.load(Ordering::SeqCst)
+                    && !RECONNECT_PAUSED.load(Ordering::SeqCst)
+                    && last_stats_polled.elapsed() >= STATS_POLL_INTERVAL
+                {
+                    last_stats_polled = Instant::now();
+                    let report = pc.get_stats(Instant::now(), webrtc::peer_connection::StatsSelector::None).await;
+
+                    // 合并所有 inbound RTP stream 指标
+                    let (pkts_recv, pkts_lost_i64, jitter_s, bytes_recv, nack_count) =
+                        report.inbound_rtp_streams().fold(
+                            (0u64, 0i64, 0.0f64, 0u64, 0u32),
+                            |acc, s| {
+                                (
+                                    acc.0 + s.received_rtp_stream_stats.packets_received,
+                                    acc.1 + s.received_rtp_stream_stats.packets_lost,
+                                    acc.2.max(s.received_rtp_stream_stats.jitter),
+                                    acc.3 + s.bytes_received,
+                                    acc.4 + s.nack_count,
+                                )
+                            },
+                        );
+
+                    // 丢包率（负数 packets_lost 代表实际恢复了，按 0 处理）
+                    let pkts_lost = pkts_lost_i64.max(0) as u64;
+                    let loss_rate = if pkts_recv + pkts_lost > 0 {
+                        pkts_lost as f64 / (pkts_recv + pkts_lost) as f64 * 100.0
+                    } else {
+                        0.0
+                    };
+
+                    // 合并所有 outbound RTP stream 指标
+                    let (pkts_sent, bytes_sent) =
+                        report.outbound_rtp_streams().fold(
+                            (0u64, 0u64),
+                            |acc, s| (acc.0 + s.sent_rtp_stream_stats.packets_sent, acc.1 + s.sent_rtp_stream_stats.bytes_sent),
+                        );
+
+                    // ICE RTT：找 nominated 的 candidate pair
+                    let rtt_ms = report.candidate_pairs()
+                        .find(|p| p.nominated)
+                        .map(|p| p.current_round_trip_time * 1000.0)
+                        .unwrap_or(0.0);
+
+                    info!(
+                        "[P2P-WEBRTC-STATS] 📊 recv={}B/{}pkt loss={:.2}% jitter={:.1}ms nack={} | send={}B/{}pkt | rtt={:.0}ms",
+                        bytes_recv, pkts_recv, loss_rate, jitter_s * 1000.0, nack_count,
+                        bytes_sent, pkts_sent, rtt_ms
+                    );
                 }
 
                 // ─── Offer 方：定时重发 SdpOffer（无限次 + 递增间隔，Day 33）───
