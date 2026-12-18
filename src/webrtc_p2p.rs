@@ -60,8 +60,10 @@ use rtc::rtp_transceiver::rtp_sender::{
 use rtc::peer_connection::configuration::interceptor_registry::{
     Registry, register_default_interceptors
 };
-// Chg-011：弱网丢包模拟 LossyInterceptor 需要的 trait + 类型
-use rtc::interceptor::{Interceptor, Slot, StreamInfo, TaggedPacket};
+// Day 43：FEC FlexFEC-03 正向纠错 + Chg-011 弱网丢包模拟
+use rtc::interceptor::{
+    FlexFec03ReceiveBuilder, FlexFec03SendBuilder, Interceptor, Slot, StreamInfo, TaggedPacket,
+};
 use rtc::sansio::Protocol;
 
 // 内部模块
@@ -784,6 +786,12 @@ async fn build_pc_core(
     let registry = Registry::new();
     let registry = register_default_interceptors(registry, &mut media_engine)
         .map_err(|e| anyhow!("[P2P] register_default_interceptors 失败: {}", e))?;
+
+    // Day 43：FEC FlexFEC-03 正向纠错（NACK 重传 + FEC 双保险）
+    // Slot::FecEncoder 在 NackResponder 之上，先缓存→再产 FEC 修复包→再发媒体包
+    // Slot::FecDecoder 在 NackGenerator 之前，先 FEC 恢复→再判断 gap 发 NACK
+    let registry = registry.with(Slot::FecEncoder, FlexFec03SendBuilder::new().build());
+    let registry = registry.with(Slot::FecDecoder, FlexFec03ReceiveBuilder::new().build());
 
     // Chg-011：弱网丢包模拟 —— 读 env GARH_WEAKNET_LOSS_PCT，只在 sender 端（is_offer）挂载
     // Slot 3500：在 NackResponder(4000, send_buffer 缓存) 和 Pacer(3000) 之间
