@@ -485,11 +485,13 @@ async fn main() -> Result<()> {
         };
 
         // VP8 编码线程（Day 24 三路 fan-out：IPC + Relay + P2P）
+        // Day 44：加 bitrate channel（bounded 1，满了丢新值——GCC 估计几百 ms 才变一次）
         let capture_rx = capture_engine.as_ref().unwrap().frame_rx.clone();
+        let (bitrate_tx, bitrate_rx) = crossbeam_channel::bounded::<u32>(1);
         let stop = Arc::new(AtomicBool::new(false));
         encode_stop = Some(stop.clone());
         tokio::task::spawn_blocking(move || {
-            encode::run_encode_loop(capture_rx, frame_tx, Some(relay_tx), p2p_tx_for_encode, stop);
+            encode::run_encode_loop(capture_rx, frame_tx, Some(relay_tx), p2p_tx_for_encode, Some(bitrate_rx), stop);
         });
 
         // HookEvent channel（bounded 1024，满了丢新事件——鼠标 Move 事件量大会压满）
@@ -620,6 +622,8 @@ async fn main() -> Result<()> {
                 clipboard_tx: Some(clip_recv_tx),
                 // Day 31：Controlled 是发视频方，不需要 BGRA 回推 Flutter
                 bgra_tx: None,
+                // Day 44：GCC 拥塞控制 → channel → encode loop set_bitrate
+                bitrate_tx: Some(bitrate_tx),
             };
             let shutdown_for_p2p = shutdown_rx.resubscribe();
             info!("[P2P] 🚀 Controlled(Offer) → webrtc_offer=true → 启 P2P task + VP8 Track");
@@ -772,6 +776,8 @@ async fn main() -> Result<()> {
             clipboard_tx: Some(clip_recv_tx_c),
             // Day 31：P2P 收视频 BGRA → channel → IPC → Flutter 渲染
             bgra_tx: Some(bgra_tx.clone()),
+            // Day 44：Controller 是收视频方，不跑 VP8 encoder → 不需要 GCC 码率通道
+            bitrate_tx: None,
         };
         let shutdown_for_p2p_c = shutdown_rx.resubscribe();
             info!("[P2P] 🚀 Controller(Answer) → 启 P2P task（等 SdpOffer + 键鼠 DC 发送）");

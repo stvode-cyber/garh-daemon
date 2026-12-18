@@ -45,11 +45,13 @@ pub struct EncodedFrame {
 /// 编码引擎：独立线程，从 capture_rx 读 BGRA → 降采样 → VP8 编码 → 推到 frame_tx
 /// Day 9 加 relay_tx：一帧双路（IPC Flutter + Relay WebSocket）
 /// Day 24 加 p2p_tx：一帧三路（IPC + Relay + WebRTC P2P TrackLocalStaticSample）
+/// Day 44 加 bitrate_rx：GCC/TWCC 拥塞控制热更新码率
 pub fn run_encode_loop(
     capture_rx: crossbeam_channel::Receiver<CapturedFrame>,
     frame_tx: crossbeam_channel::Sender<EncodedFrame>,
     relay_tx: Option<crossbeam_channel::Sender<EncodedFrame>>,
     p2p_tx: Option<crossbeam_channel::Sender<EncodedFrame>>,
+    bitrate_rx: Option<crossbeam_channel::Receiver<u32>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     info!(
@@ -94,6 +96,14 @@ pub fn run_encode_loop(
         }
 
         let enc = encoder.as_mut().unwrap();
+
+        // Day 44: GCC/TWCC 拥塞控制热更新码率（非阻塞，几百 ms 才一次变化）
+        if let Some(rx) = &bitrate_rx {
+            if let Ok(new_kbps) = rx.try_recv() {
+                enc.set_bitrate(new_kbps);
+                info!("[ENC] 码率自适应：{} kbps → {} kbps", ENC_BITRATE_KBPS, new_kbps);
+            }
+        }
 
         // 降采样 BGRA → BGRA 960×540（线性最近邻，够快）
         let mut scaled = vec![0u8; (ENC_W as usize) * (ENC_H as usize) * 4];

@@ -61,8 +61,10 @@ use rtc::peer_connection::configuration::interceptor_registry::{
     Registry, register_default_interceptors
 };
 // Day 43：FEC FlexFEC-03 正向纠错 + Chg-011 弱网丢包模拟
+// Day 44：GCC 拥塞控制 + TargetBitrateChanged → encoder set_bitrate 热更新
 use rtc::interceptor::{
-    FlexFec03ReceiveBuilder, FlexFec03SendBuilder, Interceptor, Slot, StreamInfo, TaggedPacket,
+    Attribute, CongestionControlBuilder, FlexFec03ReceiveBuilder, FlexFec03SendBuilder, Gcc,
+    Interceptor, Slot, StreamInfo, TaggedPacket,
 };
 use rtc::sansio::Protocol;
 
@@ -95,6 +97,8 @@ pub struct P2PCfg {
     /// Day 31：P2P BGRA 帧 → IPC 管道给 Flutter 渲染
     ///   (bgra_bytes, width, height) try_send → main.rs → ipc.rs frame pipe
     pub bgra_tx: Option<crossbeam_channel::Sender<(Vec<u8>, u32, u32)>>,
+    /// Day 44：GCC 拥塞控制估计 → crossbeam channel → encode loop set_bitrate 热更新
+    pub bitrate_tx: Option<crossbeam_channel::Sender<u32>>,
 }
 
 // ─── P2-B re-offer 期间 VP8 encode 暂停标志 ───
@@ -738,7 +742,72 @@ impl Interceptor for LossyInterceptor {
 }
 
 // =====================================================================
-// GAP-011：P2pCore —— build_pc_core() 返回值（rebuild 旧 PC 时复用）
+// Day 44：TargetBitrateBridgeInterceptor
+// =====================================================================
+// GCC Slot=1000 在 read 路径（RTCP feedback）计算带宽估计，
+// 把 Attribute::TargetBitrateChanged { bits_per_second } 加到 RTCP feedback packet 上
+// 这个桥接 interceptor 紧跟 GCC（Slot 500）消费 attribute，
+// bits_per_second（f64 bps）→ 转 kbps → crossbeam channel try_send
+// encode loop 订阅 channel → VpxEncoder::set_bitrate 热更新编码器内部码率
+//
+// 设计：bounded(1) channel，满了丢新值不阻塞 interceptor pipeline
+// GCC 估计变化几百 ms 一次，丢了也不影响下一轮 estimate update
+
+#[derive(Default)]
+struct TargetBitrateBridgeInterceptor {
+    bitrate_tx: Option<crossbeam_channel::Sender<u32>>,
+    write_queue: VecDeque<TaggedPacket>,
+    read_queue: VecDeque<TaggedPacket>,
+}
+
+impl TargetBitrateBridgeInterceptor {
+    fn new(bitrate_tx: crossbeam_channel::Sender<u32>) -> Self {
+        Self {
+            bitrate_tx: Some(bitrate_tx),
+            write_queue: VecDeque::new(),
+            read_queue: VecDeque::new(),
+        }
+    }
+}
+
+impl Protocol<TaggedPacket, TaggedPacket, ()> for TargetBitrateBridgeInterceptor {
+    type Rout = TaggedPacket;
+    type Wout = TaggedPacket;
+    type Eout = ();
+    type Error = rtc::shared::error::Error;
+    type Time = Instant;
+
+    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+        // 查 GCC 加的 TargetBitrateChanged attribute variant
+        let probe = Attribute::TargetBitrateChanged { bits_per_second: 0.0 };
+        if msg.message.has(&probe) {
+            if let Some(&Attribute::TargetBitrateChanged { bits_per_second }) = msg.message.get(&probe) {
+                let kbps = (bits_per_second / 1000.0) as u32;
+                if let Some(tx) = &self.bitrate_tx {
+                    let _ = tx.try_send(kbps); // bounded(1)，满了丢
+                }
+            }
+        }
+        self.read_queue.push_back(msg);
+        Ok(())
+    }
+
+    fn poll_read(&mut self) -> Option<Self::Rout> { self.read_queue.pop_front() }
+    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+        self.write_queue.push_back(msg);
+        Ok(())
+    }
+    fn poll_write(&mut self) -> Option<Self::Wout> { self.write_queue.pop_front() }
+    fn handle_timeout(&mut self, _now: Instant) -> Result<(), Self::Error> { Ok(()) }
+    fn poll_timeout(&mut self) -> Option<Self::Time> { None }
+}
+
+impl Interceptor for TargetBitrateBridgeInterceptor {
+    fn bind_local_stream(&mut self, _info: &StreamInfo) {}
+    fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
+    fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
+    fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+}
 // =====================================================================
 /// PeerConnection + VP8 track + 两个 DC + 相关 engine，主循环包 Option 可重建
 struct P2pCore {
@@ -786,6 +855,22 @@ async fn build_pc_core(
     let registry = Registry::new();
     let registry = register_default_interceptors(registry, &mut media_engine)
         .map_err(|e| anyhow!("[P2P] register_default_interceptors 失败: {}", e))?;
+
+    // Day 44：GCC 拥塞控制（Slot 1000 = 最靠近 application）
+    // 完整依赖链：TwccReceiver(8000) 收对端 TWCC feedback
+    // → CongestionControl(1000) 里的 Gcc estimator 算带宽
+    // → handle_read 加 Attribute::TargetBitrateChanged { bits_per_second }
+    // → 桥接 Slot 500 消费 attribute → channel → encode loop set_bitrate 热更新
+    // 只在 bitrate_tx 有值时插——controller 侧可能没 VP8 encoder 但也需要 GCC 控码率
+    let registry = if let Some(bitrate_tx) = &cfg.bitrate_tx {
+        info!("[P2P] Day 44 启用 GCC 拥塞控制：Twcc → GCC → 热更新码率");
+        let gcc = CongestionControlBuilder::new(Gcc::default()).build();
+        let bridge = TargetBitrateBridgeInterceptor::new(bitrate_tx.clone());
+        let registry = registry.with(Slot::CongestionControl, gcc);
+        registry.with(Slot::from(500), bridge)
+    } else {
+        registry
+    };
 
     // Day 43：FEC FlexFEC-03 正向纠错（NACK 重传 + FEC 双保险）
     // Slot::FecEncoder 在 NackResponder 之上，先缓存→再产 FEC 修复包→再发媒体包
