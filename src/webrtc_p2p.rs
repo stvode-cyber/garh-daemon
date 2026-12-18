@@ -778,11 +778,13 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TargetBitrateBridgeInterceptor
     type Time = Instant;
 
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        // 查 GCC 加的 TargetBitrateChanged attribute variant
+        // 消费 GCC(1000) 在 RTCP feedback 上的 TargetBitrateChanged attribute
+        // GCC 在 read 路径处理 controller 端发来的 TWCC → 算带宽 → 加 attribute → Bridge consume
         let probe = Attribute::TargetBitrateChanged { bits_per_second: 0.0 };
         if msg.message.has(&probe) {
             if let Some(&Attribute::TargetBitrateChanged { bits_per_second }) = msg.message.get(&probe) {
                 let kbps = (bits_per_second / 1000.0) as u32;
+                info!("[Bridge] GCC TargetBitrateChanged: {:.0} bps → {} kbps", bits_per_second, kbps);
                 if let Some(tx) = &self.bitrate_tx {
                     let _ = tx.try_send(kbps); // bounded(1)，满了丢
                 }
@@ -879,15 +881,18 @@ async fn build_pc_core(
     let registry = registry.with(Slot::FecDecoder, FlexFec03ReceiveBuilder::new().build());
 
     // Chg-011：弱网丢包模拟 —— 读 env GARH_WEAKNET_LOSS_PCT，只在 sender 端（is_offer）挂载
-    // Slot 3500：在 NackResponder(4000, send_buffer 缓存) 和 Pacer(3000) 之间
-    // 先缓存 → 再丢包 → receiver 见 gap → 发 NACK → sender 从缓存重传 ✨
+    // Day 44 关键修改：Slot 从 3500 移到 6500（FecEncoder=5000/FecDecoder=6000 之后）
+    // 原因：Slot 3500 在 FEC Encoder 之前丢 RTP → FEC Encoder 补 FEC → controller FecDecoder 恢复 RTP
+    //       → receiver 端真实观测 loss 只有 ~4-5%（不是 30%）→ GCC 收到的 TWCC feedback 认为网络好
+    //       → GCC 不触发码率自适应！Slot 6500 丢 FEC 编码后的最终 RTP+FEC 包
+    //       → controller FecDecoder 无法恢复 → receiver 端观测到真正 ~30% 丢包 → GCC 正确响应
     let loss_pct: u8 = std::env::var("GARH_WEAKNET_LOSS_PCT")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     let registry = if loss_pct > 0 && is_offer {
-        warn!("[LOSSY] 🌐 WEAKNET 模式已启用: {}% 丢包率（sender 端 is_offer=true）", loss_pct);
-        registry.with(Slot::from(3500), LossyInterceptor::new(loss_pct))
+        warn!("[LOSSY] 🌐 WEAKNET 模式已启用: {}% 丢包率（sender 端 is_offer=true, Slot=6500 after FEC Encoder）", loss_pct);
+        registry.with(Slot::from(6500), LossyInterceptor::new(loss_pct))
     } else {
         registry
     };
