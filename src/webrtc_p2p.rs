@@ -62,9 +62,11 @@ use rtc::peer_connection::configuration::interceptor_registry::{
 };
 // Day 43：FEC FlexFEC-03 正向纠错 + Chg-011 弱网丢包模拟
 // Day 44：GCC 拥塞控制 + TargetBitrateChanged → encoder set_bitrate 热更新
+// Day 44 Fix: register_default_interceptors 只调 configure_twcc_receiver_only（缺 TwccSender）
+// → 手动加 TwccSenderBuilder 让 sender 端往 RTP header 塞 TWCC seq number
 use rtc::interceptor::{
     Attribute, CongestionControlBuilder, FlexFec03ReceiveBuilder, FlexFec03SendBuilder, Gcc,
-    Interceptor, Slot, StreamInfo, TaggedPacket,
+    Interceptor, Slot, StreamInfo, TaggedPacket, TwccSenderBuilder,
 };
 use rtc::sansio::Protocol;
 
@@ -761,9 +763,9 @@ struct TargetBitrateBridgeInterceptor {
 }
 
 impl TargetBitrateBridgeInterceptor {
-    fn new(bitrate_tx: crossbeam_channel::Sender<u32>) -> Self {
+    fn new(bitrate_tx: Option<crossbeam_channel::Sender<u32>>) -> Self {
         Self {
-            bitrate_tx: Some(bitrate_tx),
+            bitrate_tx,
             write_queue: VecDeque::new(),
             read_queue: VecDeque::new(),
         }
@@ -778,17 +780,27 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TargetBitrateBridgeInterceptor
     type Time = Instant;
 
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        // 消费 GCC(1000) 在 RTCP feedback 上的 TargetBitrateChanged attribute
-        // GCC 在 read 路径处理 controller 端发来的 TWCC → 算带宽 → 加 attribute → Bridge consume
         let probe = Attribute::TargetBitrateChanged { bits_per_second: 0.0 };
-        if msg.message.has(&probe) {
+        let has_attr = msg.message.has(&probe);
+        if has_attr {
             if let Some(&Attribute::TargetBitrateChanged { bits_per_second }) = msg.message.get(&probe) {
                 let kbps = (bits_per_second / 1000.0) as u32;
-                info!("[Bridge] GCC TargetBitrateChanged: {:.0} bps → {} kbps", bits_per_second, kbps);
+                info!("[Bridge] 🎯 GCC TargetBitrateChanged: {:.0} bps → {} kbps", bits_per_second, kbps);
                 if let Some(tx) = &self.bitrate_tx {
-                    let _ = tx.try_send(kbps); // bounded(1)，满了丢
+                    let _ = tx.try_send(kbps);
                 }
             }
+        }
+        static BRIDGE_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = BRIDGE_READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // 每次 RTP（非 RTCP）都打，前 5 次 RTCP 也打
+        if let rtc::interceptor::Packet::Rtp(ref rtp_packet) = msg.message.packet {
+            let has_ext4 = rtp_packet.header.get_extension(4).is_some();
+            if n < 3 || n % 500 == 0 {
+                info!("[Bridge] handle_read #{} — RTP has_TWCC_ext4={} ssrc={}", n, has_ext4, rtp_packet.header.ssrc);
+            }
+        } else if n < 5 || n % 200 == 0 {
+            info!("[Bridge] handle_read #{} — RTCP has_GCC_attr={}", n, has_attr);
         }
         self.read_queue.push_back(msg);
         Ok(())
@@ -796,6 +808,16 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TargetBitrateBridgeInterceptor
 
     fn poll_read(&mut self) -> Option<Self::Rout> { self.read_queue.pop_front() }
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+        static BRIDGE_WRITE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = BRIDGE_WRITE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n == 1 || n % 500 == 0 {
+            if let rtc::interceptor::Packet::Rtp(ref rtp_packet) = msg.message.packet {
+                let has_ext4 = rtp_packet.header.get_extension(4).is_some();
+                info!("[Bridge] handle_write #{} — has_TWCC_ext4={}", n, has_ext4);
+            } else {
+                info!("[Bridge] handle_write #{} — NOT RTP", n);
+            }
+        }
         self.write_queue.push_back(msg);
         Ok(())
     }
@@ -805,9 +827,17 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TargetBitrateBridgeInterceptor
 }
 
 impl Interceptor for TargetBitrateBridgeInterceptor {
-    fn bind_local_stream(&mut self, _info: &StreamInfo) {}
+    fn bind_local_stream(&mut self, info: &StreamInfo) {
+        let exts: Vec<String> = info.rtp_header_extensions.iter()
+            .map(|e| format!("id={} uri={}", e.id, e.uri)).collect();
+        info!("[Bridge] 📌 bind_local_stream ssrc={} exts=[{}]", info.ssrc, exts.join(", "));
+    }
     fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
-    fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
+    fn bind_remote_stream(&mut self, info: &StreamInfo) {
+        let exts: Vec<String> = info.rtp_header_extensions.iter()
+            .map(|e| format!("id={} uri={}", e.id, e.uri)).collect();
+        info!("[Bridge] 📌 bind_remote_stream ssrc={} exts=[{}]", info.ssrc, exts.join(", "));
+    }
     fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
 }
 // =====================================================================
@@ -853,25 +883,39 @@ async fn build_pc_core(
     media_engine.register_codec(video_codec.clone(), RtpCodecKind::Video)
         .map_err(|e| anyhow!("[P2P] MediaEngine 注册 VP8 失败: {}", e))?;
 
-    // Day 32 P-024：默认 interceptor chain（NACK + RTCP + TWCC）
+    // Day 32 P-024：默认 interceptor chain（NACK + RTCP + TWCC Receiver only ⚠️）
     let registry = Registry::new();
     let registry = register_default_interceptors(registry, &mut media_engine)
         .map_err(|e| anyhow!("[P2P] register_default_interceptors 失败: {}", e))?;
 
-    // Day 44：GCC 拥塞控制（Slot 1000 = 最靠近 application）
-    // 完整依赖链：TwccReceiver(8000) 收对端 TWCC feedback
-    // → CongestionControl(1000) 里的 Gcc estimator 算带宽
-    // → handle_read 加 Attribute::TargetBitrateChanged { bits_per_second }
-    // → 桥接 Slot 500 消费 attribute → channel → encode loop set_bitrate 热更新
-    // 只在 bitrate_tx 有值时插——controller 侧可能没 VP8 encoder 但也需要 GCC 控码率
-    let registry = if let Some(bitrate_tx) = &cfg.bitrate_tx {
-        info!("[P2P] Day 44 启用 GCC 拥塞控制：Twcc → GCC → 热更新码率");
-        let gcc = CongestionControlBuilder::new(Gcc::default()).build();
-        let bridge = TargetBitrateBridgeInterceptor::new(bitrate_tx.clone());
-        let registry = registry.with(Slot::CongestionControl, gcc);
-        registry.with(Slot::from(500), bridge)
-    } else {
-        registry
+    // ⚠️ Day 44 Fix：register_default_interceptors 内部调 configure_twcc_receiver_only
+    // 只插了 TwccReceiver(8000)，**缺 TwccSender(2000)**！
+    // → sender 端发 RTP 时没人往 header extension 塞 TWCC seq number
+    // → receiver 端 TwccReceiver 没 seq 可跟踪 → 不发 TWCC feedback → GCC 永远收不到
+    // → 手动补 TwccSender（Slot=2000，在 Pacer=3000 之前，正确位置）
+    let registry = registry.with(Slot::TwccSender, TwccSenderBuilder::new().build());
+    info!("[P2P] ⚠️ Day 44 Fix: 手动补 TwccSender(Slot=2000) — register_default_interceptors 只插了 receiver");
+
+    // Day 44：GCC 拥塞控制（Slot 1000）+ Bridge（Slot 500）
+    // GCC 只 sender 端（需要 bitrate_tx channel）
+    // Bridge 两端都插（controller 端也需要看 inbound/outbound 流量）
+    let registry = {
+        // GCC：只 sender 端
+        let registry = if let Some(bitrate_tx) = &cfg.bitrate_tx {
+            info!("[P2P] Day 44 sender 端启用 GCC 拥塞控制：Twcc → GCC → 热更新码率");
+            let gcc = CongestionControlBuilder::new(Gcc::default()).build();
+            registry.with(Slot::CongestionControl, gcc)
+        } else {
+            info!("[P2P] Day 44 receiver 端跳过 GCC（无 encoder）");
+            registry
+        };
+        // Day 44 Fix：Bridge 放 GCC(1000) **后面** Slot=1500
+        // 原来 Slot=500 在 GCC 前面，read 路径 Bridge 先跑，看不到 GCC 加的
+        // TargetBitrateChanged attribute——永远 has_GCC_attr=false！
+        // Slot=1500 之后：read 路径 GCC(1000) → Bridge(1500) 能看到 attribute
+        // write 路径 Bridge(1500) → TwccSender(2000)（大 Slot 先跑）TwccSender 先塞 seq
+        let bridge = TargetBitrateBridgeInterceptor::new(cfg.bitrate_tx.clone());
+        registry.with(Slot::from(1500), bridge)
     };
 
     // Day 43：FEC FlexFEC-03 正向纠错（NACK 重传 + FEC 双保险）
