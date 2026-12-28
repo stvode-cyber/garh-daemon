@@ -791,33 +791,12 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TargetBitrateBridgeInterceptor
                 }
             }
         }
-        static BRIDGE_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = BRIDGE_READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // 每次 RTP（非 RTCP）都打，前 5 次 RTCP 也打
-        if let rtc::interceptor::Packet::Rtp(ref rtp_packet) = msg.message.packet {
-            let has_ext4 = rtp_packet.header.get_extension(4).is_some();
-            if n < 3 || n % 500 == 0 {
-                info!("[Bridge] handle_read #{} — RTP has_TWCC_ext4={} ssrc={}", n, has_ext4, rtp_packet.header.ssrc);
-            }
-        } else if n < 5 || n % 200 == 0 {
-            info!("[Bridge] handle_read #{} — RTCP has_GCC_attr={}", n, has_attr);
-        }
         self.read_queue.push_back(msg);
         Ok(())
     }
 
     fn poll_read(&mut self) -> Option<Self::Rout> { self.read_queue.pop_front() }
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        static BRIDGE_WRITE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = BRIDGE_WRITE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if n == 1 || n % 500 == 0 {
-            if let rtc::interceptor::Packet::Rtp(ref rtp_packet) = msg.message.packet {
-                let has_ext4 = rtp_packet.header.get_extension(4).is_some();
-                info!("[Bridge] handle_write #{} — has_TWCC_ext4={}", n, has_ext4);
-            } else {
-                info!("[Bridge] handle_write #{} — NOT RTP", n);
-            }
-        }
         self.write_queue.push_back(msg);
         Ok(())
     }
@@ -827,17 +806,9 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TargetBitrateBridgeInterceptor
 }
 
 impl Interceptor for TargetBitrateBridgeInterceptor {
-    fn bind_local_stream(&mut self, info: &StreamInfo) {
-        let exts: Vec<String> = info.rtp_header_extensions.iter()
-            .map(|e| format!("id={} uri={}", e.id, e.uri)).collect();
-        info!("[Bridge] 📌 bind_local_stream ssrc={} exts=[{}]", info.ssrc, exts.join(", "));
-    }
+    fn bind_local_stream(&mut self, _info: &StreamInfo) {}
     fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
-    fn bind_remote_stream(&mut self, info: &StreamInfo) {
-        let exts: Vec<String> = info.rtp_header_extensions.iter()
-            .map(|e| format!("id={} uri={}", e.id, e.uri)).collect();
-        info!("[Bridge] 📌 bind_remote_stream ssrc={} exts=[{}]", info.ssrc, exts.join(", "));
-    }
+    fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
     fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
 }
 // =====================================================================
